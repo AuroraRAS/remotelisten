@@ -71,3 +71,7 @@ Thumbs.db
 *.dll
 *.exe
 
+#IDE specific files
+.agents
+.aws
+.codex
