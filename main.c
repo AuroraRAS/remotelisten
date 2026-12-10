@@ -62,9 +62,11 @@
 #define MAX_POOL_SIZE         1024u
 #define DEFAULT_MAX_IDLE      1024u
 #define MAX_IDLE_LIMIT        4096u
+#define DEFAULT_PRE_READ_LIMIT (64u * 1024u)
 #define MAX_PENDING_AUTH      256u
 #define BACKOFF_INITIAL_MS    100u
 #define BACKOFF_MAX_MS        10000u
+#define STABLE_CONNECTION_MS  10000u
 #define AUTH_TIMEOUT_MS       10000u
 #define HANDSHAKE_TIMEOUT_MS  15000u
 #define CONNECT_TIMEOUT_MS    15000u
@@ -78,12 +80,14 @@ typedef struct {
     uint8_t     *secret;
     size_t       secret_len;
     bool         is_listener;
+    bool         raw;
 
     /* listener-side */
     const char  *listen_ip;
     unsigned int client_port;
     unsigned int forwarder_port;
     unsigned int max_idle;
+    unsigned int pre_read_limit;
 
     /* forwarder-side */
     const char  *listener_ip;
@@ -117,7 +121,7 @@ typedef enum {
     POOL_NONE,
     POOL_CONNECTING,
     POOL_IDLE,
-    POOL_ACTIVE
+    POOL_ESTABLISHED
 } pool_state_e;
 
 struct async_connect;
@@ -131,7 +135,8 @@ typedef struct conn_ctx {
     config_t            *cfg;
 
     bool                 reading;
-    bool                 read_paused;
+    bool                 read_paused_for_write;
+    bool                 read_paused_for_preread;
     bool                 read_eof;
     bool                 write_shutdown_sent;
     bool                 write_shutdown_done;
@@ -145,11 +150,13 @@ typedef struct conn_ctx {
 
     char                *pending_data;
     size_t               pending_len;
+    size_t               pending_capacity;
     /* A small read can retain its entire allocation until the write completes. */
     size_t               retained_write_bytes;
 
     uv_timer_t          *timer;
-    struct async_connect *pending_srv_connect;
+    struct async_connect *pending_connect;
+    uint64_t             established_at;
 
     /* Listener FIFO idle queue */
     struct conn_ctx     *idle_prev;
@@ -207,10 +214,10 @@ typedef struct {
 typedef struct {
     uv_timer_t   reconnect_timer;
     bool         timer_init;
-    size_t       target_idle;
+    size_t       pool_size;
     size_t       connecting_count;
     size_t       idle_count;
-    size_t       active_count;
+    size_t       established_count;
     unsigned int consecutive_failures;
     bool         stopping;
 } forwarder_mgr_t;
@@ -264,6 +271,13 @@ static void on_handle_closed_free_handle(uv_handle_t *handle) {
 static void safe_close_bare(uv_handle_t *handle, uv_close_cb cb) {
     if (handle != NULL && !uv_is_closing(handle)) {
         uv_close(handle, cb);
+    }
+}
+
+static void close_tcp(uv_tcp_t *handle, uv_close_cb cb, bool reset) {
+    if (!uv_is_closing((uv_handle_t *)handle) &&
+        (!reset || uv_tcp_close_reset(handle, cb) != 0)) {
+        uv_close((uv_handle_t *)handle, cb);
     }
 }
 
@@ -328,6 +342,29 @@ static void all_conns_remove(conn_ctx_t *ctx) {
     ctx->all_prev = NULL;
     ctx->all_next = NULL;
     ctx->in_all_list = false;
+}
+
+/* Takes ownership of the handle even if context allocation fails. */
+static conn_ctx_t *new_conn(uv_tcp_t *handle, config_t *cfg, role_e role) {
+    conn_ctx_t *ctx = calloc(1, sizeof(conn_ctx_t));
+    if (ctx == NULL) {
+        perror("calloc failed for connection context");
+        close_tcp(handle, on_handle_closed_free_handle, cfg->raw);
+        return NULL;
+    }
+
+    ctx->handle = handle;
+    ctx->role = role;
+    ctx->cfg = cfg;
+    handle->data = ctx;
+    all_conns_add(ctx);
+    configure_tcp_socket(handle, cfg->keepalive);
+    return ctx;
+}
+
+static void link_peers(conn_ctx_t *a, conn_ctx_t *b) {
+    a->peer = (uv_stream_t *)b->handle;
+    b->peer = (uv_stream_t *)a->handle;
 }
 
 static void idle_push_back(conn_ctx_t *ctx) {
@@ -427,20 +464,18 @@ static int conn_start_timer(conn_ctx_t *ctx, uint64_t timeout_ms) {
 }
 
 static void on_closed(uv_handle_t *handle) {
-    conn_ctx_t *ctx = handle->data;
-    if (ctx != NULL) {
-        if (ctx->pending_data != NULL) {
-            free(ctx->pending_data);
-            ctx->pending_data = NULL;
-            ctx->pending_len = 0;
-        }
-        handle->data = NULL;
-        free(ctx);
-    }
+    free(handle->data);
     free(handle);
 }
 
-static void close_conn(conn_ctx_t *ctx) {
+static void discard_pending_data(conn_ctx_t *ctx) {
+    free(ctx->pending_data);
+    ctx->pending_data = NULL;
+    ctx->pending_len = 0;
+    ctx->pending_capacity = 0;
+}
+
+static void close_conn_internal(conn_ctx_t *ctx, bool reset) {
     if (ctx == NULL || ctx->closing) {
         return;
     }
@@ -453,17 +488,13 @@ static void close_conn(conn_ctx_t *ctx) {
 
     conn_stop_timer(ctx);
 
-    if (ctx->pending_srv_connect != NULL) {
-        async_connect_t *attempt = ctx->pending_srv_connect;
-        ctx->pending_srv_connect = NULL;
+    if (ctx->pending_connect != NULL) {
+        async_connect_t *attempt = ctx->pending_connect;
+        ctx->pending_connect = NULL;
         async_connect_cancel(attempt);
     }
 
-    if (ctx->pending_data != NULL) {
-        free(ctx->pending_data);
-        ctx->pending_data = NULL;
-        ctx->pending_len = 0;
-    }
+    discard_pending_data(ctx);
 
     idle_remove(ctx);
 
@@ -487,6 +518,11 @@ static void close_conn(conn_ctx_t *ctx) {
         }
     }
 
+    /* libuv cannot reset a stream on which uv_shutdown has been requested. */
+    if (ctx->handle != NULL) {
+        close_tcp(ctx->handle, on_closed, reset && !ctx->write_shutdown_sent);
+    }
+
     pool_state_e pstate = ctx->pool_state;
     ctx->pool_state = POOL_NONE;
     switch (pstate) {
@@ -506,12 +542,20 @@ static void close_conn(conn_ctx_t *ctx) {
             forwarder_on_failure();
         }
         break;
-    case POOL_ACTIVE:
-        if (g_fwd.active_count > 0) {
-            g_fwd.active_count--;
+    case POOL_ESTABLISHED:
+        g_fwd.established_count--;
+        if (g_fwd.stopping) {
+            break;
         }
-        if (!g_fwd.stopping &&
-            (!g_fwd.timer_init || !uv_is_active((uv_handle_t *)&g_fwd.reconnect_timer))) {
+        if (ctx->cfg->raw && reset) {
+            if (uv_now(loop) - ctx->established_at >= STABLE_CONNECTION_MS) {
+                g_fwd.consecutive_failures = 0;
+            }
+            forwarder_on_failure();
+        } else {
+            if (ctx->cfg->raw) {
+                g_fwd.consecutive_failures = 0;
+            }
             forwarder_replenish(loop);
         }
         break;
@@ -519,10 +563,10 @@ static void close_conn(conn_ctx_t *ctx) {
     default:
         break;
     }
+}
 
-    if (ctx->handle != NULL && !uv_is_closing((uv_handle_t *)ctx->handle)) {
-        uv_close((uv_handle_t *)ctx->handle, on_closed);
-    }
+static void close_conn(conn_ctx_t *ctx) {
+    close_conn_internal(ctx, false);
 }
 
 static void close_pair(uv_stream_t *stream) {
@@ -537,32 +581,42 @@ static void close_pair(uv_stream_t *stream) {
     uv_stream_t *peer = ctx->peer;
     ctx->peer = NULL;
 
-    conn_ctx_t *peer_ctx = NULL;
-    if (peer != NULL) {
-        if (peer->data != NULL) {
-            peer_ctx = peer->data;
-            peer_ctx->peer = NULL;
-        }
+    conn_ctx_t *peer_ctx = peer != NULL ? peer->data : NULL;
+    if (peer_ctx != NULL) {
+        peer_ctx->peer = NULL;
     }
 
-    close_conn(ctx);
-    if (peer != NULL) {
-        if (peer_ctx != NULL) {
-            close_conn(peer_ctx);
-        } else {
-            safe_close_bare((uv_handle_t *)peer, on_handle_closed_free_handle);
-        }
+    /* Preserve FIN for a drained relay and propagate terminal errors as resets. */
+    bool reset = ctx->cfg->raw &&
+        !(peer_ctx != NULL && ctx->write_shutdown_done && peer_ctx->write_shutdown_done);
+
+    /* Release the raw slot only after both sockets have been closed. */
+    if (ctx->cfg->raw && ctx->pool_state == POOL_ESTABLISHED && peer_ctx != NULL) {
+        conn_ctx_t *slot = ctx;
+        ctx = peer_ctx;
+        peer_ctx = slot;
+    }
+    close_conn_internal(ctx, reset);
+    close_conn_internal(peer_ctx, reset);
+    if (peer != NULL && peer_ctx == NULL) {
+        safe_close_bare((uv_handle_t *)peer, on_handle_closed_free_handle);
     }
 }
 
 /* --- Reading Helpers --- */
 static void alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf) {
-    (void)handle;
+    conn_ctx_t *ctx = handle->data;
     size_t sz = suggested_size;
     if (sz == 0) {
         sz = 4096u;
     } else if (sz > ALLOC_MAX_SIZE) {
         sz = ALLOC_MAX_SIZE;
+    }
+    if (ctx->cfg->raw && ctx->role == ROLE_L_FWD_IDLE) {
+        size_t remaining = ctx->cfg->pre_read_limit - ctx->pending_len;
+        if (sz > remaining) {
+            sz = remaining;
+        }
     }
     buf->base = malloc(sz);
     if (buf->base == NULL) {
@@ -578,7 +632,8 @@ static int start_reading(conn_ctx_t *ctx) {
         uv_is_closing((uv_handle_t *)ctx->handle)) {
         return UV_EINVAL;
     }
-    if (ctx->reading) {
+    if (ctx->reading || ctx->read_eof || ctx->read_paused_for_write ||
+        ctx->read_paused_for_preread) {
         return 0;
     }
     int rc = uv_read_start((uv_stream_t *)ctx->handle, alloc_cb, forward_read);
@@ -631,10 +686,10 @@ static void after_write(uv_write_t *req, int status) {
 
     if (dest_ctx->peer != NULL && !uv_is_closing((uv_handle_t *)dest_ctx->peer)) {
         conn_ctx_t *src_ctx = dest_ctx->peer->data;
-        if (src_ctx != NULL && src_ctx->read_paused && !src_ctx->closing &&
-            !src_ctx->read_eof && src_ctx->hs == HS_NONE &&
+        if (src_ctx != NULL && src_ctx->read_paused_for_write && !src_ctx->closing &&
+            src_ctx->hs == HS_NONE &&
             dest_ctx->retained_write_bytes <= WRITE_LOW_WATERMARK) {
-            src_ctx->read_paused = false;
+            src_ctx->read_paused_for_write = false;
             if (start_reading(src_ctx) != 0) {
                 close_pair((uv_stream_t *)src_ctx->handle);
             }
@@ -693,6 +748,42 @@ static int stream_write_copy(conn_ctx_t *dest_ctx, const void *data, size_t len,
     }
     memcpy(copy, data, len);
     return stream_write_owned(dest_ctx, copy, len, copy, len, close_on_complete);
+}
+
+static int forward_data(conn_ctx_t *src, char *alloc_base, size_t alloc_len,
+                        char *data, size_t len) {
+    conn_ctx_t *dest = src->peer->data;
+    int rc = stream_write_owned(dest, alloc_base, alloc_len, data, len, false);
+    if (rc != 0) {
+        if (!src->closing) {
+            close_pair((uv_stream_t *)src->handle);
+        }
+    } else if (dest->retained_write_bytes >= WRITE_HIGH_WATERMARK) {
+        src->read_paused_for_write = true;
+        stop_reading(src);
+    }
+    return rc;
+}
+
+static int flush_pending_data(conn_ctx_t *src) {
+    if (src->pending_len == 0) {
+        return 0;
+    }
+    char *data = src->pending_data;
+    size_t len = src->pending_len;
+    size_t capacity = src->pending_capacity;
+    src->pending_data = NULL;
+    src->pending_len = 0;
+    src->pending_capacity = 0;
+    return forward_data(src, data, capacity, data, len);
+}
+
+static bool start_relay(conn_ctx_t *a, conn_ctx_t *b) {
+    if (start_reading(a) != 0 || start_reading(b) != 0) {
+        close_pair((uv_stream_t *)a->handle);
+        return false;
+    }
+    return true;
 }
 
 /* --- Reusable Dual-Stack Async Connect Helper (P1-7) --- */
@@ -972,6 +1063,14 @@ static async_connect_t *async_connect_start(uv_loop_t *loop, const char *host,
 }
 
 /* --- Forwarder: Target Server Connection --- */
+static void send_server_connect_failure(conn_ctx_t *listener_ctx) {
+    discard_pending_data(listener_ctx);
+    uint8_t fail_sig = HANDSHAKE_FAIL;
+    if (stream_write_copy(listener_ctx, &fail_sig, 1, true) != 0) {
+        close_conn(listener_ctx);
+    }
+}
+
 static void on_server_connected(uv_tcp_t *server_handle, int status, void *user_data) {
     conn_ctx_t *listener_ctx = user_data;
 
@@ -983,49 +1082,21 @@ static void on_server_connected(uv_tcp_t *server_handle, int status, void *user_
         return;
     }
 
-    listener_ctx->pending_srv_connect = NULL;
-    uv_stream_t *listener_stream = (uv_stream_t *)listener_ctx->handle;
+    listener_ctx->pending_connect = NULL;
 
     if (status != 0 || server_handle == NULL) {
         log_uv_error(status, "Failed to connect to target server");
-        free(listener_ctx->pending_data);
-        listener_ctx->pending_data = NULL;
-        listener_ctx->pending_len = 0;
-
-        uint8_t fail_sig = HANDSHAKE_FAIL;
-        if (stream_write_copy(listener_ctx, &fail_sig, 1, true) != 0) {
-            close_conn(listener_ctx);
-        }
+        send_server_connect_failure(listener_ctx);
         return;
     }
 
-    conn_ctx_t *server_ctx = calloc(1, sizeof(conn_ctx_t));
+    conn_ctx_t *server_ctx = new_conn(server_handle, listener_ctx->cfg, ROLE_F_SERVER);
     if (server_ctx == NULL) {
-        perror("calloc failed for server context");
-        safe_close_bare((uv_handle_t *)server_handle, on_handle_closed_free_handle);
-        free(listener_ctx->pending_data);
-        listener_ctx->pending_data = NULL;
-        listener_ctx->pending_len = 0;
-
-        uint8_t fail_sig = HANDSHAKE_FAIL;
-        if (stream_write_copy(listener_ctx, &fail_sig, 1, true) != 0) {
-            close_conn(listener_ctx);
-        }
+        send_server_connect_failure(listener_ctx);
         return;
     }
 
-    server_ctx->handle = server_handle;
-    server_ctx->role = ROLE_F_SERVER;
-    server_ctx->hs = HS_NONE;
-    server_ctx->pool_state = POOL_NONE;
-    server_ctx->peer = listener_stream;
-    server_ctx->cfg = listener_ctx->cfg;
-    server_handle->data = server_ctx;
-    all_conns_add(server_ctx);
-
-    configure_tcp_socket(server_handle, listener_ctx->cfg->keepalive);
-
-    listener_ctx->peer = (uv_stream_t *)server_handle;
+    link_peers(listener_ctx, server_ctx);
     listener_ctx->hs = HS_NONE;
 
     printf("[forwarder] Connected to server %s:%u (handle %p)\n",
@@ -1037,30 +1108,8 @@ static void on_server_connected(uv_tcp_t *server_handle, int status, void *user_
         return;
     }
 
-    if (listener_ctx->pending_data != NULL && listener_ctx->pending_len > 0) {
-        char *pdata = listener_ctx->pending_data;
-        size_t plen = listener_ctx->pending_len;
-        listener_ctx->pending_data = NULL;
-        listener_ctx->pending_len = 0;
-        if (stream_write_owned(server_ctx, pdata, plen, pdata, plen, false) != 0) {
-            return;
-        }
-    }
-
-    if (start_reading(server_ctx) != 0) {
-        close_pair(listener_stream);
+    if (flush_pending_data(listener_ctx) != 0 || !start_relay(server_ctx, listener_ctx)) {
         return;
-    }
-
-    if (!listener_ctx->closing && !server_ctx->closing &&
-        !uv_is_closing((uv_handle_t *)listener_stream) &&
-        !uv_is_closing((uv_handle_t *)server_handle)) {
-        if (server_ctx->retained_write_bytes >= WRITE_HIGH_WATERMARK) {
-            listener_ctx->read_paused = true;
-        } else if (start_reading(listener_ctx) != 0) {
-            close_pair(listener_stream);
-            return;
-        }
     }
 
     printf("[forwarder] Streaming started between listener and server.\n");
@@ -1076,17 +1125,10 @@ static void start_server_connect(conn_ctx_t *listener_ctx) {
         CONNECT_TIMEOUT_MS, on_server_connected, listener_ctx);
 
     if (attempt == NULL) {
-        free(listener_ctx->pending_data);
-        listener_ctx->pending_data = NULL;
-        listener_ctx->pending_len = 0;
-
-        uint8_t fail_sig = HANDSHAKE_FAIL;
-        if (stream_write_copy(listener_ctx, &fail_sig, 1, true) != 0) {
-            close_conn(listener_ctx);
-        }
+        send_server_connect_failure(listener_ctx);
         return;
     }
-    listener_ctx->pending_srv_connect = attempt;
+    listener_ctx->pending_connect = attempt;
 }
 
 /* --- Half-Close Shutdown Callback (P1-3) --- */
@@ -1118,18 +1160,49 @@ static void on_shutdown(uv_shutdown_t *req, int status) {
     }
 }
 
+/* uv_shutdown sends FIN after all writes already submitted to the peer. */
+static int propagate_eof(conn_ctx_t *src) {
+    conn_ctx_t *dest = src->peer->data;
+    int rc;
+    if (dest == NULL || dest->closing || uv_is_closing((uv_handle_t *)src->peer)) {
+        rc = UV_EPIPE;
+    } else if (dest->write_shutdown_sent) {
+        return 0;
+    } else {
+        uv_shutdown_t *req = malloc(sizeof(uv_shutdown_t));
+        if (req == NULL) {
+            rc = UV_ENOMEM;
+        } else {
+            rc = uv_shutdown(req, src->peer, on_shutdown);
+            if (rc == 0) {
+                dest->write_shutdown_sent = true;
+                return 0;
+            }
+            free(req);
+        }
+    }
+    log_uv_error(rc, "failed to propagate EOF");
+    close_pair((uv_stream_t *)src->handle);
+    return rc;
+}
+
 /* --- Forwarder Pool Management (P1-1) --- */
 static void forwarder_on_paired(conn_ctx_t *ctx) {
     if (ctx->pool_state == POOL_IDLE) {
-        ctx->pool_state = POOL_ACTIVE;
+        ctx->pool_state = POOL_ESTABLISHED;
         if (g_fwd.idle_count > 0) {
             g_fwd.idle_count--;
         }
-        g_fwd.active_count++;
+        g_fwd.established_count++;
         if (!g_fwd.stopping) {
             forwarder_replenish(uv_handle_get_loop((uv_handle_t *)ctx->handle));
         }
     }
+}
+
+static void forwarder_connect_failed(void) {
+    g_fwd.connecting_count--;
+    forwarder_on_failure();
 }
 
 static void on_fwd_connected_to_listener(uv_tcp_t *listener_handle, int status, void *user_data) {
@@ -1147,33 +1220,18 @@ static void on_fwd_connected_to_listener(uv_tcp_t *listener_handle, int status, 
 
     if (status != 0 || listener_handle == NULL) {
         log_uv_error(status, "failed to connect to listener");
-        if (g_fwd.connecting_count > 0) {
-            g_fwd.connecting_count--;
-        }
-        forwarder_on_failure();
+        forwarder_connect_failed();
         return;
     }
 
-    conn_ctx_t *ctx = calloc(1, sizeof(conn_ctx_t));
+    conn_ctx_t *ctx = new_conn(listener_handle, &g_cfg, ROLE_F_LISTENER);
     if (ctx == NULL) {
-        perror("calloc failed for forwarder listener context");
-        safe_close_bare((uv_handle_t *)listener_handle, on_handle_closed_free_handle);
-        if (g_fwd.connecting_count > 0) {
-            g_fwd.connecting_count--;
-        }
-        forwarder_on_failure();
+        forwarder_connect_failed();
         return;
     }
 
-    ctx->handle = listener_handle;
-    ctx->role = ROLE_F_LISTENER;
     ctx->hs = HS_F_WAIT_AUTH_CHALLENGE;
     ctx->pool_state = POOL_CONNECTING;
-    ctx->cfg = &g_cfg;
-    listener_handle->data = ctx;
-    all_conns_add(ctx);
-
-    configure_tcp_socket(listener_handle, g_cfg.keepalive);
 
     if (conn_start_timer(ctx, AUTH_TIMEOUT_MS) != 0 || start_reading(ctx) != 0) {
         close_conn(ctx);
@@ -1184,22 +1242,74 @@ static void on_fwd_connected_to_listener(uv_tcp_t *listener_handle, int status, 
            g_cfg.listener_ip, g_cfg.listener_port, (void *)listener_handle);
 }
 
+static void on_raw_listener_connected(uv_tcp_t *handle, int status, void *user_data) {
+    conn_ctx_t *server = user_data;
+    server->pending_connect = NULL;
+
+    if (status != 0 || handle == NULL) {
+        log_uv_error(status, "failed to connect to listener");
+        close_conn_internal(server, true);
+        return;
+    }
+
+    conn_ctx_t *listener = new_conn(handle, &g_cfg, ROLE_F_LISTENER);
+    if (listener == NULL) {
+        close_conn_internal(server, true);
+        return;
+    }
+
+    link_peers(server, listener);
+    server->pool_state = POOL_ESTABLISHED;
+    server->established_at = uv_now(uv_handle_get_loop((uv_handle_t *)handle));
+    g_fwd.connecting_count--;
+    g_fwd.established_count++;
+
+    if (start_relay(server, listener)) {
+        printf("[forwarder] Raw relay established.\n");
+    }
+}
+
+static void on_raw_server_connected(uv_tcp_t *handle, int status, void *user_data) {
+    (void)user_data;
+    if (status != 0 || handle == NULL) {
+        log_uv_error(status, "Failed to connect to target server");
+        forwarder_connect_failed();
+        return;
+    }
+
+    conn_ctx_t *server = new_conn(handle, &g_cfg, ROLE_F_SERVER);
+    if (server == NULL) {
+        forwarder_connect_failed();
+        return;
+    }
+
+    /* This slot stays reserved during the second dial. */
+    server->pool_state = POOL_CONNECTING;
+    printf("[forwarder] Attempting connection to listener %s:%u...\n",
+           g_cfg.listener_ip, g_cfg.listener_port);
+    server->pending_connect = async_connect_start(
+        uv_handle_get_loop((uv_handle_t *)handle), g_cfg.listener_ip, g_cfg.listener_port,
+        CONNECT_TIMEOUT_MS, on_raw_listener_connected, server);
+    if (server->pending_connect == NULL) {
+        close_conn_internal(server, true);
+    }
+}
+
 static void forwarder_start_one_connect(uv_loop_t *loop) {
     if (g_fwd.stopping) {
         return;
     }
-    printf("[forwarder] Attempting connection to listener %s:%u...\n",
-           g_cfg.listener_ip, g_cfg.listener_port);
+    const char *host = g_cfg.raw ? g_cfg.server_ip : g_cfg.listener_ip;
+    unsigned int port = g_cfg.raw ? g_cfg.server_port : g_cfg.listener_port;
+    printf("[forwarder] Attempting connection to %s %s:%u...\n",
+           g_cfg.raw ? "server" : "listener", host, port);
     g_fwd.connecting_count++;
 
     async_connect_t *attempt = async_connect_start(
-        loop, g_cfg.listener_ip, g_cfg.listener_port,
-        CONNECT_TIMEOUT_MS, on_fwd_connected_to_listener, loop);
+        loop, host, port, CONNECT_TIMEOUT_MS,
+        g_cfg.raw ? on_raw_server_connected : on_fwd_connected_to_listener, NULL);
     if (attempt == NULL) {
-        if (g_fwd.connecting_count > 0) {
-            g_fwd.connecting_count--;
-        }
-        forwarder_on_failure();
+        forwarder_connect_failed();
     }
 }
 
@@ -1211,7 +1321,8 @@ static void forwarder_replenish(uv_loop_t *loop) {
         return;
     }
     while (!g_fwd.stopping &&
-           (g_fwd.connecting_count + g_fwd.idle_count) < g_fwd.target_idle) {
+           g_fwd.connecting_count + (g_cfg.raw ? g_fwd.established_count : g_fwd.idle_count)
+               < g_fwd.pool_size) {
         forwarder_start_one_connect(loop);
         if (g_fwd.timer_init && uv_is_active((uv_handle_t *)&g_fwd.reconnect_timer)) {
             break;
@@ -1273,6 +1384,27 @@ static void forwarder_on_failure(void) {
 }
 
 /* --- Core Protocol & Zero-Copy Forwarding Read Loop --- */
+static void preread_idle(conn_ctx_t *ctx, const uv_buf_t *buf, size_t len) {
+    if (ctx->pending_data == NULL) {
+        ctx->pending_capacity = ctx->cfg->pre_read_limit;
+        ctx->pending_data = malloc(ctx->pending_capacity);
+        if (ctx->pending_data == NULL) {
+            perror("malloc failed for pre-read buffer");
+            free(buf->base);
+            close_pair((uv_stream_t *)ctx->handle);
+            return;
+        }
+    }
+    memcpy(ctx->pending_data + ctx->pending_len, buf->base, len);
+    free(buf->base);
+    ctx->pending_len += len;
+
+    if (ctx->pending_len == ctx->cfg->pre_read_limit) {
+        ctx->read_paused_for_preread = true;
+        stop_reading(ctx);
+    }
+}
+
 static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     conn_ctx_t *ctx = stream->data;
     if (ctx == NULL || ctx->closing) {
@@ -1288,35 +1420,16 @@ static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
         return;
     }
 
+    bool raw_idle = ctx->cfg->raw && ctx->role == ROLE_L_FWD_IDLE;
     if (nread < 0) {
         free(buf->base);
         ctx->reading = false;
 
-        if (nread == UV_EOF && ctx->hs == HS_NONE && ctx->peer != NULL &&
-            ctx->role != ROLE_L_FWD_IDLE && ctx->role != ROLE_L_FWD_AUTH) {
+        if (nread == UV_EOF && ctx->hs == HS_NONE && (raw_idle || ctx->peer != NULL)) {
             printf("[%s] Connection read EOF (half-close).\n", role_name(ctx->role));
             ctx->read_eof = true;
-
-            conn_ctx_t *peer_ctx = ctx->peer->data;
-            if (peer_ctx == NULL || peer_ctx->closing ||
-                uv_is_closing((uv_handle_t *)ctx->peer)) {
-                close_pair(stream);
-                return;
-            }
-            if (!peer_ctx->write_shutdown_sent) {
-                peer_ctx->write_shutdown_sent = true;
-                uv_shutdown_t *sreq = malloc(sizeof(uv_shutdown_t));
-                if (sreq == NULL) {
-                    perror("malloc failed for uv_shutdown_t");
-                    close_pair(stream);
-                    return;
-                }
-                int rc = uv_shutdown(sreq, ctx->peer, on_shutdown);
-                if (rc != 0) {
-                    log_uv_error(rc, "uv_shutdown failed synchronously");
-                    free(sreq);
-                    close_pair(stream);
-                }
+            if (!raw_idle) {
+                propagate_eof(ctx);
             }
             return;
         }
@@ -1326,15 +1439,15 @@ static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
         } else {
             log_uv_error((int)nread, "read error");
         }
-        if (ctx->peer != NULL) {
-            close_pair(stream);
-        } else {
-            close_conn(ctx);
-        }
+        close_pair(stream);
         return;
     }
 
     size_t total = (size_t)nread;
+    if (raw_idle) {
+        preread_idle(ctx, buf, total);
+        return;
+    }
     size_t offset = 0;
 
     while (offset < total) {
@@ -1521,7 +1634,7 @@ static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
                     g_fwd.connecting_count--;
                 }
                 g_fwd.idle_count++;
-                if (g_fwd.idle_count == g_fwd.target_idle) {
+                if (g_fwd.idle_count == g_fwd.pool_size) {
                     g_fwd.consecutive_failures = 0;
                     uv_timer_stop(&g_fwd.reconnect_timer);
                 }
@@ -1587,6 +1700,7 @@ static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
                 }
                 memcpy(ctx->pending_data, buf->base + offset, rem);
                 ctx->pending_len = rem;
+                ctx->pending_capacity = rem;
             }
             free(buf->base);
             start_server_connect(ctx);
@@ -1594,14 +1708,7 @@ static void forward_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
         }
 
         if (ctx->hs == HS_NONE && ctx->peer != NULL) {
-            size_t data_len = total - offset;
-            conn_ctx_t *peer_ctx = ctx->peer->data;
-            if (stream_write_owned(peer_ctx, buf->base, buf->len,
-                                   buf->base + offset, data_len, false) == 0 &&
-                peer_ctx->retained_write_bytes >= WRITE_HIGH_WATERMARK) {
-                stop_reading(ctx);
-                ctx->read_paused = true;
-            }
+            forward_data(ctx, buf->base, buf->len, buf->base + offset, total - offset);
             return;
         }
 
@@ -1651,7 +1758,15 @@ static void on_listener_new_conn(uv_stream_t *server_stream, int status) {
         return;
     }
 
-    if (listener_role == ROLE_L_FWD_IDLE &&
+    if (listener_role == ROLE_L_FWD_IDLE && cfg->raw &&
+        g_listener.idle_count >= cfg->max_idle) {
+        fprintf(stderr, "[listener] Max idle forwarders (%u) reached. Rejecting %p.\n",
+                cfg->max_idle, (void *)conn_handle);
+        close_tcp(conn_handle, on_handle_closed_free_handle, true);
+        return;
+    }
+
+    if (listener_role == ROLE_L_FWD_IDLE && !cfg->raw &&
         g_listener.pending_auth_count >= MAX_PENDING_AUTH) {
         fprintf(stderr, "[listener] Too many pending auth connections (%zu). Dropping.\n",
                 g_listener.pending_auth_count);
@@ -1659,20 +1774,23 @@ static void on_listener_new_conn(uv_stream_t *server_stream, int status) {
         return;
     }
 
-    conn_ctx_t *conn_ctx = calloc(1, sizeof(conn_ctx_t));
+    conn_ctx_t *conn_ctx = new_conn(conn_handle, cfg, listener_role);
     if (conn_ctx == NULL) {
-        perror("calloc failed for new connection context");
-        uv_close((uv_handle_t *)conn_handle, on_handle_closed_free_handle);
         return;
     }
-    conn_ctx->handle = conn_handle;
-    conn_ctx->cfg = cfg;
-    conn_handle->data = conn_ctx;
-    all_conns_add(conn_ctx);
-
-    configure_tcp_socket(conn_handle, cfg->keepalive);
 
     if (listener_role == ROLE_L_FWD_IDLE) {
+        if (cfg->raw) {
+            if (start_reading(conn_ctx) != 0) {
+                close_pair((uv_stream_t *)conn_handle);
+                return;
+            }
+            idle_push_back(conn_ctx);
+            printf("[listener] Raw forwarder %p added to idle queue (idle=%zu).\n",
+                   (void *)conn_handle, g_listener.idle_count);
+            return;
+        }
+
         conn_ctx->role = ROLE_L_FWD_AUTH;
         conn_ctx->hs = HS_L_WAIT_AUTH;
         conn_ctx->counted_pending_auth = true;
@@ -1697,9 +1815,6 @@ static void on_listener_new_conn(uv_stream_t *server_stream, int status) {
         }
         printf("[listener] Forwarder %p connected; challenge sent.\n", (void *)conn_handle);
     } else {
-        conn_ctx->role = ROLE_L_CLIENT;
-        conn_ctx->hs = HS_NONE;
-
         conn_ctx_t *fwd_ctx = idle_pop_front();
         if (fwd_ctx == NULL) {
             fprintf(stderr, "[listener] No idle forwarder available for client %p. Closing.\n",
@@ -1711,9 +1826,19 @@ static void on_listener_new_conn(uv_stream_t *server_stream, int status) {
         printf("[listener] Client %p paired with idle forwarder %p.\n",
                (void *)conn_handle, (void *)fwd_ctx->handle);
 
-        conn_ctx->peer = (uv_stream_t *)fwd_ctx->handle;
-        fwd_ctx->peer = (uv_stream_t *)conn_handle;
+        link_peers(conn_ctx, fwd_ctx);
         fwd_ctx->role = ROLE_L_FWD_PAIRED;
+
+        if (cfg->raw) {
+            fwd_ctx->read_paused_for_preread = false;
+            if (flush_pending_data(fwd_ctx) != 0 ||
+                (fwd_ctx->read_eof && propagate_eof(fwd_ctx) != 0)) {
+                return;
+            }
+            start_relay(conn_ctx, fwd_ctx);
+            return;
+        }
+
         fwd_ctx->hs = HS_L_WAIT_FWD_ACK;
 
         if (conn_start_timer(fwd_ctx, HANDSHAKE_TIMEOUT_MS) != 0) {
@@ -1856,12 +1981,12 @@ static void stop_process(void) {
         }
     }
 
-    while (g_all_connects_head != NULL) {
-        async_connect_cancel(g_all_connects_head);
+    while (g_all_conns_head != NULL) {
+        close_conn_internal(g_all_conns_head, g_cfg.raw);
     }
 
-    while (g_all_conns_head != NULL) {
-        close_conn(g_all_conns_head);
+    while (g_all_connects_head != NULL) {
+        async_connect_cancel(g_all_connects_head);
     }
 }
 
@@ -1912,15 +2037,21 @@ static void print_usage(FILE *out, const char *prog) {
             "Usage (requires two running processes):\n\n"
             "  Listener Process:\n"
             "    %s -l --listen-ip <ip|host> --client-port <port> --forwarder-port <port>\n"
-            "       (--secret <key> | --secret-file <path>) [--keepalive <sec>] [--max-idle <N>]\n\n"
+            "       [--secret <key> | --secret-file <path> | --raw] [--keepalive <sec>] [--max-idle <N>]\n"
+            "       [--pre-read-limit <bytes>] (raw listener only)\n\n"
             "  Forwarder Process:\n"
             "    %s -f --listener-ip <ip|host> --listener-port <port> --server-ip <ip|host> --server-port <port>\n"
-            "       (--secret <key> | --secret-file <path>) [--keepalive <sec>] [--pool-size <N>]\n\n"
+            "       [--secret <key> | --secret-file <path> | --raw] [--keepalive <sec>] [--pool-size <N>]\n\n"
             "Environment:\n"
-            "  REMOTELISTEN_SECRET  Pre-shared secret fallback when --secret/--secret-file are omitted.\n\n"
+            "  REMOTELISTEN_SECRET  Pre-shared secret fallback in authenticated mode (the default).\n\n"
+            "Raw Mode (enable on both processes):\n"
+            "  No peer authentication or remotelisten framing. Use a trusted or externally secured network.\n"
+            "  --pool-size is the maximum number of concurrent sessions, including pre-connected slots.\n"
+            "  --pre-read-limit accepts 1 to %u bytes per idle forwarder (default %u).\n\n"
             "Defaults:\n"
             "  --keepalive %u, --pool-size %u (max %u), --max-idle %u (max %u)\n\n",
-            prog, prog, 15u, DEFAULT_POOL_SIZE, MAX_POOL_SIZE,
+            prog, prog, WRITE_HIGH_WATERMARK, DEFAULT_PRE_READ_LIMIT,
+            15u, DEFAULT_POOL_SIZE, MAX_POOL_SIZE,
             DEFAULT_MAX_IDLE, MAX_IDLE_LIMIT);
 }
 
@@ -2010,12 +2141,14 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
     cfg->keepalive = 15u;
     cfg->pool_size = DEFAULT_POOL_SIZE;
     cfg->max_idle = DEFAULT_MAX_IDLE;
+    cfg->pre_read_limit = DEFAULT_PRE_READ_LIMIT;
 
     int mode_flag = 0; /* 0=none, 1=listener, 2=forwarder */
     const char *secret_arg = NULL;
     const char *secret_file_arg = NULL;
     bool used_listener_opt = false;
     bool used_forwarder_opt = false;
+    bool used_pre_read_limit = false;
 
     enum {
         OPT_LISTEN_IP = 256,
@@ -2026,7 +2159,9 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
         OPT_LISTENER_PORT,
         OPT_SERVER_IP,
         OPT_SERVER_PORT,
-        OPT_SECRET_FILE
+        OPT_SECRET_FILE,
+        OPT_RAW,
+        OPT_PRE_READ_LIMIT
     };
 
     static const struct option long_opts[] = {
@@ -2034,12 +2169,14 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
         {"keepalive",      required_argument, 0, 'k'},
         {"secret",         required_argument, 0, 's'},
         {"secret-file",    required_argument, 0, OPT_SECRET_FILE},
+        {"raw",            no_argument,       0, OPT_RAW},
         {"pool-size",      required_argument, 0, 'p'},
         {"listen-ip",      required_argument, 0, OPT_LISTEN_IP},
         {"listen-host",    required_argument, 0, OPT_LISTEN_IP},
         {"client-port",    required_argument, 0, OPT_CLIENT_PORT},
         {"forwarder-port", required_argument, 0, OPT_FORWARDER_PORT},
         {"max-idle",       required_argument, 0, OPT_MAX_IDLE},
+        {"pre-read-limit", required_argument, 0, OPT_PRE_READ_LIMIT},
         {"listener-ip",    required_argument, 0, OPT_LISTENER_IP},
         {"listener-host",  required_argument, 0, OPT_LISTENER_IP},
         {"listener-port",  required_argument, 0, OPT_LISTENER_PORT},
@@ -2083,6 +2220,9 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
         case OPT_SECRET_FILE:
             secret_file_arg = optarg;
             break;
+        case OPT_RAW:
+            cfg->raw = true;
+            break;
         case 'p':
             used_forwarder_opt = true;
             if (!parse_uint_range(optarg, 1u, MAX_POOL_SIZE, &cfg->pool_size)) {
@@ -2114,6 +2254,15 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
             if (!parse_uint_range(optarg, 1u, MAX_IDLE_LIMIT, &cfg->max_idle)) {
                 fprintf(stderr, "Error: --max-idle must be between 1 and %u.\n",
                         MAX_IDLE_LIMIT);
+                return CLI_ERROR;
+            }
+            break;
+        case OPT_PRE_READ_LIMIT:
+            used_listener_opt = true;
+            used_pre_read_limit = true;
+            if (!parse_uint_range(optarg, 1u, WRITE_HIGH_WATERMARK, &cfg->pre_read_limit)) {
+                fprintf(stderr, "Error: --pre-read-limit must be between 1 and %u bytes.\n",
+                        WRITE_HIGH_WATERMARK);
                 return CLI_ERROR;
             }
             break;
@@ -2165,6 +2314,10 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
         fprintf(stderr, "Error: Listener-only options cannot be used with -f.\n");
         return CLI_ERROR;
     }
+    if (used_pre_read_limit && !cfg->raw) {
+        fprintf(stderr, "Error: --pre-read-limit requires --raw.\n");
+        return CLI_ERROR;
+    }
 
     if (cfg->is_listener) {
         if (cfg->listen_ip == NULL || cfg->listen_ip[0] == '\0' ||
@@ -2188,6 +2341,9 @@ static cli_result_t parse_cli(int argc, char **argv, config_t *cfg) {
     if (secret_arg != NULL && secret_file_arg != NULL) {
         fprintf(stderr, "Error: Cannot use --secret and --secret-file together.\n");
         return CLI_ERROR;
+    }
+    if (cfg->raw) {
+        return CLI_RUN;
     }
 
     if (secret_arg != NULL) {
@@ -2238,14 +2394,14 @@ int main(int argc, char **argv) {
             g_exit_code = EXIT_FAILURE;
         }
     } else {
-        g_fwd.target_idle = g_cfg.pool_size;
+        g_fwd.pool_size = g_cfg.pool_size;
         int rc = uv_timer_init(loop, &g_fwd.reconnect_timer);
         if (rc != 0) {
             log_uv_error(rc, "uv_timer_init (reconnect)");
             g_exit_code = EXIT_FAILURE;
         } else {
             g_fwd.timer_init = true;
-            printf("[forwarder] Starting with pool_size=%zu.\n", g_fwd.target_idle);
+            printf("[forwarder] Starting with pool_size=%zu.\n", g_fwd.pool_size);
             forwarder_replenish(loop);
         }
     }
